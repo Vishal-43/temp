@@ -2,7 +2,7 @@ from typing import Optional
 
 import fitz
 
-from extractor import TextBlock
+from pdf_translator.extractor import TextBlock
 
 
 BT = 0

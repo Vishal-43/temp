@@ -3,215 +3,181 @@ from typing import Optional
 
 import fitz
 
-import config
-from extractor import PageContent, ImageBlock, TableBlock
-from layout import scale_font_to_fit
+from pdf_translator import config
+from pdf_translator.extractor import PageContent
 
-CANDIDATE_FONTS = [
+FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Regular.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
-    "/usr/share/fonts/truetype/google/NotoSansDevanagari-Regular.ttf",
     "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
-    "/usr/share/fonts/truetype/NotoSansDevanagari-Regular.ttf",
-    "/usr/local/share/fonts/NotoSansDevanagari-Regular.ttf",
     "NotoSansDevanagari-Regular.ttf",
     os.path.expanduser("~/.fonts/NotoSansDevanagari-Regular.ttf"),
     os.path.expanduser("~/.local/share/fonts/NotoSansDevanagari-Regular.ttf"),
 ]
 
-FONTNAME = "Mfont"
+FONTNAME_DEV = "MDev"
 
 
-def load_marathi_font(font_path: Optional[str] = None) -> Optional[fitz.Font]:
-    paths_to_try: list[str] = []
-    if font_path and os.path.exists(font_path):
-        paths_to_try.append(font_path)
-    paths_to_try.extend(CANDIDATE_FONTS)
-
-    for path in paths_to_try:
-        if os.path.exists(path):
-            try:
-                with open(path, "rb") as f:
-                    fontbuf = f.read()
-                font = fitz.Font(fontname=FONTNAME, fontbuf=fontbuf)
-                return font
-            except Exception:
-                continue
-
-    try:
-        font = fitz.Font(fontname="notosansdevanagari")
-        return font
-    except Exception:
-        pass
-
+def find_font_path(custom_path: Optional[str] = None) -> Optional[str]:
+    if custom_path and os.path.isfile(custom_path):
+        return custom_path
+    for p in FONT_CANDIDATES:
+        if os.path.isfile(p):
+            return p
     return None
 
 
+def _is_devanagari(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x0900 <= cp <= 0x097F) or (0xA8E0 <= cp <= 0xA8FF) or (0x1CD0 <= cp <= 0x1CFF)
+
+
+def _script_segments(text: str) -> list[tuple[str, str]]:
+    segs: list[tuple[str, str]] = []
+    cur = ""
+    mode: Optional[str] = None
+    for ch in text:
+        m = "devanagari" if _is_devanagari(ch) else "latin"
+        if mode is None:
+            mode = m
+            cur = ch
+        elif m == mode:
+            cur += ch
+        else:
+            segs.append((mode, cur))
+            cur = ch
+            mode = m
+    if cur:
+        segs.append((mode, cur))
+    return segs
+
+
 def render_page(
-    output_doc: fitz.Document,
-    page_content: PageContent,
+    doc: fitz.Document,
+    pc: PageContent,
     translations: dict[int, str],
-    font: Optional[fitz.Font],
+    dev_font_path: Optional[str],
     font_size_scale: float,
     logger,
 ):
-    pw = page_content.page_width
-    ph = page_content.page_height
-    page = output_doc.new_page(width=pw, height=ph)
+    pw, ph = pc.page_width, pc.page_height
+    page = doc.new_page(width=pw, height=ph)
 
-    _draw_vector_drawings(page, page_content.drawings, logger)
-    _insert_images(page, page_content.images, logger)
-    _place_translated_text(page, page_content, translations, font, font_size_scale, logger)
-    _draw_tables(page, page_content.tables, font, font_size_scale, logger)
+    dev_font: Optional[fitz.Font] = None
+    lat_font = fitz.Font("helv")
 
+    if dev_font_path and os.path.isfile(dev_font_path):
+        try:
+            dev_font = fitz.Font(fontfile=dev_font_path)
+            page.insert_font(fontname=FONTNAME_DEV, fontfile=dev_font_path)
+        except Exception as e:
+            logger.warning("Font embed failed: %s", e)
 
-def _draw_vector_drawings(page: fitz.Page, drawings: list[dict], logger):
-    for d in drawings:
+    # Drawings
+    for d in pc.drawings:
         try:
             color = d.get("color", (0, 0, 0))
             width = d.get("width", 1)
-            fill = d.get("fill", None)
-            items = d.get("items", [])
-            for item in items:
+            fill = d.get("fill")
+            for item in d.get("items", []):
                 if not item:
                     continue
-                op = item[0]
-                args = item[1:]
+                op, args = item[0], item[1:]
                 if op == "re":
-                    rect = fitz.Rect(args[0])
-                    page.draw_rect(rect, color=color, width=width, fill=fill)
-                elif op == "qu":
-                    quad = fitz.Quad(args[0])
-                    page.draw_quad(quad, color=color, width=width, fill=fill)
+                    page.draw_rect(fitz.Rect(args[0]), color=color, width=width, fill=fill)
                 elif op == "l":
                     page.draw_line(args[0], args[1], color=color, width=width)
-                elif op == "c":
-                    page.draw_bezier(args[0], args[1], args[2], args[3],
-                                     color=color, width=width)
-                elif op == "ll":
-                    page.draw_line(args[0], args[1], color=color, width=width)
-        except Exception as exc:
-            logger.debug(f"Drawing failed: {exc}")
+        except Exception:
+            pass
 
-
-def _insert_images(page: fitz.Page, images: list[ImageBlock], logger):
-    for img in images:
+    # Images
+    for img in pc.images:
         try:
-            page.insert_image(
-                img.bbox,
-                stream=img.image_bytes,
-                keepaspectratio=True,
-            )
-        except Exception as exc:
-            logger.warning(f"Image insert failed at {img.bbox}: {exc}")
+            page.insert_image(img.bbox, stream=img.image_bytes, keepaspectratio=True)
+        except Exception:
+            pass
 
+    # Text blocks
+    if dev_font is None:
+        for blk in pc.text_blocks:
+            mr = translations.get(blk.block_id, blk.text)
+            if not mr.strip():
+                continue
+            sz = max(blk.font_size * font_size_scale, config.MIN_FONT_SIZE)
+            try:
+                page.insert_textbox(blk.bbox, mr, fontname="helv", fontsize=sz, color=(0, 0, 0))
+            except Exception:
+                pass
+    else:
+        line_spacing = 1.15
+        for blk in pc.text_blocks:
+            mr = translations.get(blk.block_id, blk.text)
+            if not mr.strip():
+                continue
+            sz = max(blk.font_size * font_size_scale, config.MIN_FONT_SIZE)
+            bw = blk.x1 - blk.x0
+            bh = blk.y1 - blk.y0
+            if bw <= 0 or bh <= 0:
+                continue
 
-def _place_translated_text(
-    page: fitz.Page,
-    pc: PageContent,
-    translations: dict[int, str],
-    font: Optional[fitz.Font],
-    font_size_scale: float,
-    logger,
-):
-    text_color = (0.0, 0.0, 0.0)
+            tw = fitz.TextWriter(fitz.Rect(0, 0, pw, ph))
+            cursor_x = blk.x0
+            cursor_y = blk.y1
+            line_h = sz * line_spacing
+            line_start_x = blk.x0
 
-    for block in pc.text_blocks:
-        translated = translations.get(block.block_id, block.text)
-        if not translated.strip():
-            continue
+            for mode, seg in _script_segments(mr):
+                f = dev_font if mode == "devanagari" else lat_font
+                seg_w = f.text_length(seg, fontsize=sz) if f else len(seg) * sz * 0.5
+                if cursor_x + seg_w > blk.x1 and cursor_x > line_start_x:
+                    cursor_x = line_start_x
+                    cursor_y -= line_h
+                    if cursor_y < blk.y0:
+                        break
+                tw.append((cursor_x, cursor_y), seg, font=f, fontsize=sz)
+                cursor_x = tw.last_point.x
 
-        bbox = block.bbox
-        new_size = block.font_size * font_size_scale
+            try:
+                tw.write_text(page, overlay=True)
+            except Exception:
+                pass
 
-        if font is not None:
-            new_size = scale_font_to_fit(translated, bbox, new_size, font)
-        new_size = max(new_size, config.MIN_FONT_SIZE)
-
-        align_map = {0: fitz.TEXT_ALIGN_LEFT, 1: fitz.TEXT_ALIGN_CENTER, 2: fitz.TEXT_ALIGN_RIGHT}
-        align = align_map.get(block.alignment, fitz.TEXT_ALIGN_LEFT)
-
-        try:
-            if font is not None:
-                page.insert_textbox(
-                    bbox, translated,
-                    fontname=FONTNAME,
-                    fontsize=new_size,
-                    color=text_color,
-                    align=align,
-                    lineheight=1.1,
-                )
-            else:
-                page.insert_textbox(
-                    bbox, translated,
-                    fontname="helv",
-                    fontsize=new_size,
-                    color=text_color,
-                    align=align,
-                    lineheight=1.1,
-                )
-        except Exception as exc:
-            logger.warning(f"Text insert failed at {bbox}: {exc}")
-
-
-def _draw_tables(
-    page: fitz.Page,
-    tables: list[TableBlock],
-    font: Optional[fitz.Font],
-    font_size_scale: float,
-    logger,
-):
-    for table in tables:
-        for row in table.cells:
-            for cell in row:
-                try:
-                    cell_rect = fitz.Rect(cell.bbox)
-                    page.draw_rect(cell_rect, color=(0, 0, 0), width=0.5)
-
-                    cell_text = cell.text.strip()
-                    if cell_text:
-                        cell_font_size = 8 * font_size_scale
-                        cell_font_size = max(cell_font_size, config.MIN_FONT_SIZE)
-                        if font is not None:
-                            page.insert_textbox(
-                                cell.bbox, cell_text,
-                                fontname=FONTNAME,
-                                fontsize=cell_font_size,
-                                color=(0, 0, 0),
-                                align=fitz.TEXT_ALIGN_LEFT,
-                            )
-                        else:
-                            page.insert_textbox(
-                                cell.bbox, cell_text,
-                                fontname="helv",
-                                fontsize=cell_font_size,
-                                color=(0, 0, 0),
-                            )
-                except Exception as exc:
-                    logger.debug(f"Table cell draw failed: {exc}")
+    # Tables
+    if dev_font is not None:
+        tw = fitz.TextWriter(fitz.Rect(0, 0, pw, ph))
+        for tbl in pc.tables:
+            for row in tbl.cells:
+                for cell in row:
+                    try:
+                        page.draw_rect(fitz.Rect(cell.bbox), color=(0, 0, 0), width=0.5)
+                        if cell.text.strip():
+                            csz = max(8 * font_size_scale, config.MIN_FONT_SIZE)
+                            cx = cell.bbox[0] + 2
+                            cy = cell.bbox[3] - 2
+                            for mode, seg in _script_segments(cell.text):
+                                f = dev_font if mode == "devanagari" else lat_font
+                                tw.append((cx, cy), seg, font=f, fontsize=csz)
+                                cx = tw.last_point.x
+                    except Exception:
+                        pass
+        tw.write_text(page, overlay=True)
 
 
 def create_output_pdf(
     output_path: str,
-    pages_content: list[PageContent],
-    all_translations: dict[int, dict[int, str]],
+    pages: list[PageContent],
+    translations: dict[int, dict[int, str]],
     font_path: Optional[str],
     font_size_scale: float,
     logger,
 ):
     doc = fitz.Document()
-    font = load_marathi_font(font_path)
-
-    if font is None:
-        logger.warning(
-            "No Devanagari font found. Marathi text may not render correctly. "
-            "Install Noto Sans Devanagari: sudo apt install fonts-noto-cjk"
-        )
-
-    for pc in pages_content:
-        translations = all_translations.get(pc.page_num, {})
-        render_page(doc, pc, translations, font, font_size_scale, logger)
-
+    fp = find_font_path(font_path)
+    if fp is None:
+        logger.warning("No Devanagari font. Install Noto Sans Devanagari.")
+    for pc in pages:
+        trans = translations.get(pc.page_num, {})
+        render_page(doc, pc, trans, fp, font_size_scale, logger)
     doc.save(output_path, deflate=True, garbage=4)
     doc.close()

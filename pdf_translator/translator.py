@@ -6,8 +6,8 @@ from typing import Optional
 
 import requests
 
-import config
-from utils import retry
+from pdf_translator import config
+from pdf_translator.utils import retry
 
 TRANSLATION_PROMPT = """Translate the following English text into natural, fluent Marathi.
 
