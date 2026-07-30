@@ -1,0 +1,16 @@
+# Core PDF processing
+PyMuPDF>=1.24.0
+pdfplumber>=0.11.0
+Pillow>=10.0.0
+tqdm>=4.66.0
+
+# Ollama backend (local use only, not needed on Colab)
+requests>=2.31.0
+
+# HuggingFace backend (used on Colab T4 GPU)
+transformers>=4.40.0
+sentencepiece>=0.1.99
+sacremoses>=0.0.53
+accelerate>=0.28.0
+# torch is pre-installed on Colab; install separately for local GPU use:
+# pip install torch --index-url https://download.pytorch.org/whl/cu121
